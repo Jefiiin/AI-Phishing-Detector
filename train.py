@@ -1,95 +1,40 @@
-import json, joblib, numpy as np, pandas as pd, matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from scipy import stats
-from sklearn.model_selection import train_test_split, cross_val_score, StratifiedKFold
-from sklearn.linear_model import LogisticRegression
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
-from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_score,
-                             roc_auc_score, confusion_matrix, roc_curve)
-from features import FEATURES, extract
+"""Download the three public datasets, pool them and train the URL model.  Run:  python train.py"""
+import os, re, random, urllib.request
+import numpy as np, pandas as pd, joblib, json
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.linear_model import SGDClassifier
+from sklearn.metrics import roc_auc_score, average_precision_score
+from urlmodel import HV, clean, _tfidf
+from verdict import reg, host_of
 
-raw = pd.read_csv("dataset_full.csv")
-R = {"raw_rows": len(raw), "raw_cols": raw.shape[1], "missing": int(raw.isna().sum().sum()),
-     "full_dups": int(raw.duplicated().sum())}
-df = raw[FEATURES + ["phishing"]].drop_duplicates()
-R["rows"] = len(df); R["n_feat"] = len(FEATURES)
-R["classes"] = df.phishing.value_counts().to_dict()
-R["no_path"] = df.groupby("phishing").directory_length.apply(lambda s: float((s == -1).mean())).to_dict()
+SRC = {"B.csv": "https://raw.githubusercontent.com/faizann24/Using-machine-learning-to-detect-malicious-URLs/master/data/data.csv",
+       "pdb.txt": "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-links-ACTIVE.txt",
+       # third-party GitHub mirror of the PhiUSIIL dataset (UCI id 967, CC BY 4.0)
+       "phi.csv": "https://raw.githubusercontent.com/nikhi20-900/phishing-url-detection/HEAD/data/PhiUSIIL_Phishing_URL_Dataset.csv"}
+for f, u in SRC.items():
+    if not os.path.exists(f): print("downloading", f); urllib.request.urlretrieve(u, f)
 
-key = ["length_url", "domain_length", "qty_dot_url", "qty_hyphen_url", "qty_slash_url", "directory_length"]
-R["desc"], R["tests"] = {}, {}
-for c in key:
-    a, b = df[df.phishing == 0][c], df[df.phishing == 1][c]
-    if c == "directory_length":
-        a, b = a[a >= 0], b[b >= 0]
-    u, p = stats.mannwhitneyu(a, b)
-    R["desc"][c] = [float(a.mean()), float(a.median()), float(b.mean()), float(b.median())]
-    R["tests"][c] = [float(u), float(p), float(abs(1 - 2 * u / (len(a) * len(b))))]
-    q1, q3 = df[c].quantile([.25, .75]); i = q3 - q1
-    R.setdefault("outliers", {})[c] = float(((df[c] < q1 - 1.5 * i) | (df[c] > q3 + 1.5 * i)).mean())
-ct = pd.crosstab(df.directory_length >= 0, df.phishing)
-chi = stats.chi2_contingency(ct)
-R["chi"] = [float(chi.statistic), float(np.sqrt(chi.statistic / len(df)))]
+B = pd.read_csv("B.csv", on_bad_lines="skip").dropna()
+B = pd.DataFrame({"url": B.url.astype(str), "y": (B.label == "bad").astype(int), "src": np.where(B.label == "bad", "B_bad", "B_good")})
+P = pd.read_csv("phi.csv", usecols=["URL", "label"])
+P = pd.DataFrame({"url": P.URL, "y": 1 - P.label, "src": np.where(P.label == 1, "Phi_legit", "Phi_phish")})
+lines = open("pdb.txt", errors="ignore").read().splitlines(); random.seed(11)
+C = pd.DataFrame({"url": random.sample(lines, 140000), "y": 1, "src": "C_phish"})
+D = pd.concat([B, P, C], ignore_index=True); D["c"] = D.url.map(clean); D = D[D.c.str.len() > 3].drop_duplicates("c")
+D["rd"] = D.c.map(lambda c: reg(host_of(c))); D["has_path"] = D.c.str.contains(r"[/?#]")
 
-plt.rcParams.update({"font.size": 11})
-def save(n): plt.tight_layout(); plt.savefig(n, dpi=170); plt.close()
-plt.figure(figsize=(6, 3.4))
-v = [R["classes"][0], R["classes"][1]]
-plt.bar(["Legitimate", "Phishing"], v, color=["#2a7ab9", "#d9534f"])
-for i, x in enumerate(v): plt.text(i, x, f"{x:,}", ha="center", va="bottom")
-plt.ylabel("URLs"); plt.ylim(0, max(v) * 1.12); save("f_class.png")
-plt.figure(figsize=(6, 3.4))
-for l, n, c in [(0, "Legitimate", "#2a7ab9"), (1, "Phishing", "#d9534f")]:
-    plt.hist(df[df.phishing == l].length_url.clip(upper=200), bins=50, alpha=.6, label=n, color=c, density=True)
-plt.xlabel("URL length (clipped at 200)"); plt.ylabel("Density"); plt.legend(); save("f_len.png")
-cc = df[key + ["phishing"]].corr(method="spearman")
-plt.figure(figsize=(6.4, 5)); plt.imshow(cc, cmap="coolwarm", vmin=-1, vmax=1)
-plt.xticks(range(len(cc)), cc.columns, rotation=45, ha="right"); plt.yticks(range(len(cc)), cc.columns)
-for i in range(len(cc)):
-    for j in range(len(cc)): plt.text(j, i, f"{cc.iat[i,j]:.2f}", ha="center", va="center", fontsize=8)
-plt.colorbar(); save("f_corr.png")
-
-X, y = df[FEATURES], df.phishing
-Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=.2, stratify=y, random_state=42)
-R["train"], R["test"] = len(Xtr), len(Xte)
-models = {
-    "Logistic Regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, class_weight="balanced")),
-    "Decision Tree": DecisionTreeClassifier(max_depth=15, min_samples_leaf=5, class_weight="balanced", random_state=42),
-    "Random Forest": RandomForestClassifier(n_estimators=100, min_samples_leaf=3, max_depth=22, class_weight="balanced",
-                                            random_state=42, n_jobs=-1)}
-cv = StratifiedKFold(5, shuffle=True, random_state=42)
-R["res"] = {}
-plt.figure(figsize=(6, 4))
-for n, m in models.items():
-    s = cross_val_score(m, Xtr, ytr, cv=cv, scoring="f1")
-    m.fit(Xtr, ytr); pr = m.predict(Xte); pb = m.predict_proba(Xte)[:, 1]
-    R["res"][n] = [accuracy_score(yte, pr), precision_score(yte, pr), recall_score(yte, pr),
-                   f1_score(yte, pr), roc_auc_score(yte, pb), float(s.mean()), float(s.std()),
-                   recall_score(yte, pr, pos_label=0)]
-    a, b, _ = roc_curve(yte, pb); plt.plot(a, b, label=f"{n} (AUC {R['res'][n][4]:.3f})")
-plt.plot([0, 1], [0, 1], "k--", lw=1); plt.xlabel("False positive rate"); plt.ylabel("True positive rate")
-plt.legend(fontsize=9); save("f_roc.png")
-rf = models["Random Forest"]
-cm = confusion_matrix(yte, rf.predict(Xte)); R["cm"] = cm.tolist()
-plt.figure(figsize=(4.4, 3.8)); plt.imshow(cm, cmap="Blues")
-for i in range(2):
-    for j in range(2): plt.text(j, i, f"{cm[i,j]:,}", ha="center", va="center", color="white" if cm[i,j] > cm.max()/2 else "black")
-plt.xticks([0, 1], ["Legitimate", "Phishing"]); plt.yticks([0, 1], ["Legitimate", "Phishing"])
-plt.xlabel("Predicted"); plt.ylabel("Actual"); save("f_cm.png")
-imp = pd.Series(rf.feature_importances_, FEATURES).nlargest(10)
-R["imp"] = imp.to_dict()
-plt.figure(figsize=(6, 3.8)); imp[::-1].plot.barh(color="#2a7ab9"); plt.xlabel("Importance"); save("f_imp.png")
-
-urls = ["https://www.google.com", "https://www.ritchennai.org", "https://en.wikipedia.org/wiki/Phishing",
-        "https://github.com/scikit-learn/scikit-learn",
-        "http://192.168.10.5/secure/login.php?user=abc@example.com",
-        "http://paypal.com.account-verify.example.net/signin/update.php?id=8812"]
-pp = rf.predict_proba(pd.DataFrame([extract(u) for u in urls])[FEATURES])[:, 1]
-R["samples"] = list(zip(urls, pp.tolist()))
-joblib.dump(rf, "model.joblib", compress=3)
-json.dump(R, open("results.json", "w"), indent=1)
-print(json.dumps(R, indent=1))
+# split by registered domain so no website appears in both train and test
+a, te = next(GroupShuffleSplit(1, test_size=.2, random_state=42).split(D, groups=D.rd))
+tr, va = next(GroupShuffleSplit(1, test_size=.125, random_state=1).split(D.iloc[a], groups=D.rd.iloc[a])); tr, va = a[tr], a[va]
+Tr, Va, Te = D.iloc[tr], D.iloc[va], D.iloc[te]
+deep = Tr[Tr.has_path]; sel = deep[np.random.RandomState(0).rand(len(deep)) < .5]      # domain-only copies remove the "has a path" shortcut
+Trn = pd.concat([Tr, sel.assign(c=sel.c.map(lambda s: re.split(r"[/?#]", s, 1)[0]))])
+Xtr = HV.transform(Trn.c); idf = TfidfTransformer(sublinear_tf=True).fit(Xtr).idf_.astype(np.float32)
+Xtr, Xva, Xte = _tfidf(Xtr, idf), _tfidf(HV.transform(Va.c), idf), _tfidf(HV.transform(Te.c), idf)
+sg = SGDClassifier(loss="log_loss", alpha=2e-7, class_weight="balanced", max_iter=15, tol=None, random_state=42).fit(Xtr, Trn.y)
+coef, b = sg.coef_.ravel().astype(np.float32), float(sg.intercept_[0]); sig = lambda z: 1 / (1 + np.exp(-z))
+sva, ste = sig(Xva @ coef + b), sig(Xte @ coef + b)
+tw, th = float(np.quantile(sva[Va.y == 0], .95)), float(np.quantile(sva[Va.y == 0], .99))   # 5% and 1% false-alarm levels
+joblib.dump(dict(coef=coef, b=b, idf=idf, t_warn=tw, t_high=th), "model.joblib", compress=3)
+print("test AUC %.4f  PR-AUC %.4f" % (roc_auc_score(Te.y, ste), average_precision_score(Te.y, ste)))
